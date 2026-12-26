@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches UVC devices (interface class 14) plus Macrosilicon capture
+         cards (0x534D: MS2109/MS2130 report vendor-specific descriptors on
+         some firmwares, so the VID alone guarantees a match). -->
+    <usb-device class="14" />
+    <usb-device vendor-id="21325" />
+</resources>

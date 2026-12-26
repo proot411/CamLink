@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">CamLink</string>
+    <string name="notification_channel_name">CamLink Streaming</string>
+    <string name="notification_title">CamLink is streaming</string>
+</resources>

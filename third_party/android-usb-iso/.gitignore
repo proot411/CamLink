@@ -1,0 +1,9 @@
+/rust/target/
+/android/.gradle/
+/android/build/
+/android/lib/build/
+# CamLink vendors the prebuilt ISO transport so clones build without a
+# Rust toolchain (see README "Building"); keep jniLibs in the tree.
+*.iml
+.idea/
+local.properties

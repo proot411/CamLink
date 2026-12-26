@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CamLink design tokens: broadcast/video-gear dark.
+     Single accent (signal green), red reserved for REC/stop states only. -->
+<resources>
+    <color name="camlink_background">#0E1117</color>
+    <color name="camlink_surface">#161B22</color>
+    <color name="camlink_surface_alt">#1C2430</color>
+    <color name="camlink_border">#262C36</color>
+    <color name="camlink_text">#E6EDF3</color>
+    <color name="camlink_muted">#8B949E</color>
+    <color name="camlink_accent">#00E5A0</color>
+    <color name="camlink_accent_dim">#0A3D2C</color>
+    <color name="camlink_rec">#FF3B30</color>
+    <color name="camlink_danger">#FF6B6B</color>
+</resources>
