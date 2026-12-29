@@ -242,6 +242,18 @@ class HttpServer(
         val json = JSONObject()
         json.put("streaming", s.streaming)
         json.put("previewing", s.previewing)
+        // JSONObject.put(key, null) REMOVES the key — use the sentinel so
+        // "unknown signal" serializes as JSON null instead of vanishing.
+        json.put("hdmi_signal", s.hdmiSignal ?: JSONObject.NULL)
+        json.put(
+            "placeholder",
+            when (s.placeholder) {
+                com.camlink.app.model.PlaceholderKind.DEVICE_LOST -> "device_lost"
+                com.camlink.app.model.PlaceholderKind.NO_SIGNAL -> "no_signal"
+                null -> JSONObject.NULL
+            }
+        )
+        json.put("device_connected", s.deviceConnected)
         json.put("encoder_status", s.encoderStatus.name)
         json.put("device_name", s.deviceName)
         json.put("device_id", s.deviceId)

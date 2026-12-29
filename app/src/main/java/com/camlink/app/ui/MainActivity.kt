@@ -145,7 +145,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CamLinkApp(viewModel: AppViewModel) {
     val stats by viewModel.stats.collectAsState()
-    if (stats.previewing) {
+    // The no-device screen keeps the user on the monitor — the pipeline
+    // (and stream) is still alive behind the state card.
+    if (stats.previewing || stats.placeholder != null) {
         PreviewScreen(viewModel)
     } else {
         DeviceListScreen(viewModel)

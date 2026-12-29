@@ -54,6 +54,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.camlink.app.model.EncoderStatus
 import com.camlink.app.model.LiveStats
+import com.camlink.app.model.PlaceholderKind
 import com.camlink.app.preview.PreviewBridge
 import com.camlink.app.ui.AppViewModel
 import com.camlink.app.ui.components.CamButton
@@ -172,6 +173,7 @@ fun PreviewScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                     },
                     onKeyFrame = viewModel::requestKeyFrame,
                     onEnd = viewModel::endPreview,
+                    onReconnect = viewModel::reconnect,
                     onSettings = { settingsOpen = true },
                 )
             }
@@ -219,21 +221,25 @@ private fun PreviewSurface(modifier: Modifier = Modifier) {
     )
 }
 
-/** Top HUD: state badges left; format/fps/IP readouts + fullscreen right. */
+/**
+ * Badge cluster shared by the HUD and fullscreen chrome: LIVE/REC and
+ * the transport state first, then which card owns the picture (NO DEVICE
+ * / NO SIGNAL), then the capture card's HDMI flag as a plain green
+ * SIGNAL readout — informational only, never configurable.
+ */
 @Composable
-private fun HudHeader(stats: LiveStats, onFullscreen: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top,
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (stats.streaming) {
-                StatusBadge("LIVE", AccentDim, Accent)
-            }
-            if (stats.recording) {
-                StatusBadge("REC", RecDim, Rec)
-            }
+private fun StateBadges(stats: LiveStats) {
+    if (stats.streaming) StatusBadge("LIVE", AccentDim, Accent)
+    if (stats.recording) StatusBadge("REC", RecDim, Rec)
+    when (stats.placeholder) {
+        PlaceholderKind.DEVICE_LOST -> StatusBadge(
+            text = "NO DEVICE",
+            container = SurfaceColor,
+            content = TextMuted,
+            border = BorderStroke(1.dp, Border),
+        )
+        PlaceholderKind.NO_SIGNAL -> StatusBadge("NO SIGNAL", RecDim, Rec)
+        null -> {
             if (!stats.streaming && !stats.recording) {
                 if (stats.encoderStatus == EncoderStatus.STARTING) {
                     StatusBadge(
@@ -251,6 +257,30 @@ private fun HudHeader(stats: LiveStats, onFullscreen: () -> Unit) {
                     )
                 }
             }
+        }
+    }
+    when (stats.hdmiSignal) {
+        true -> if (stats.placeholder == null) {
+            StatusBadge("SIGNAL", AccentDim, Accent)
+        }
+        false -> if (stats.placeholder != PlaceholderKind.NO_SIGNAL) {
+            // Toggle off means no card — the badge still tells the truth.
+            StatusBadge("NO SIGNAL", RecDim, Rec)
+        }
+        null -> Unit
+    }
+}
+
+/** Top HUD: state badges left; format/fps/IP readouts + fullscreen right. */
+@Composable
+private fun HudHeader(stats: LiveStats, onFullscreen: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            StateBadges(stats)
             FullscreenButton(onClick = onFullscreen, exit = false)
         }
 
@@ -301,9 +331,7 @@ private fun FullscreenOverlay(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            if (stats.streaming) StatusBadge("LIVE", AccentDim, Accent)
-            if (stats.recording) StatusBadge("REC", RecDim, Rec)
-            Spacer(Modifier.size(4.dp))
+            StateBadges(stats)
             Surface(color = Color(0xCC000000), shape = RoundedCornerShape(6.dp)) {
                 Text(
                     text = "${stats.resolution.ifBlank { "0x0" }} \u00B7 " +
@@ -409,6 +437,7 @@ private fun ControlBar(
     onSnapshot: () -> Unit,
     onKeyFrame: () -> Unit,
     onEnd: () -> Unit,
+    onReconnect: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val starting = stats.encoderStatus == EncoderStatus.STARTING
@@ -421,6 +450,18 @@ private fun ControlBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // No-device screen: reconnect without ending the view. Resumes
+        // when permission survived the replug, else opens the grant
+        // dialog — either way the pipeline never left this screen.
+        if (stats.placeholder == PlaceholderKind.DEVICE_LOST) {
+            CamButton(
+                text = "Reconnect",
+                onClick = onReconnect,
+                style = CamButtonStyle.Primary,
+                enabled = !starting,
+            )
+        }
+
         if (stats.streaming) {
             CamButton(
                 text = "Stop stream",

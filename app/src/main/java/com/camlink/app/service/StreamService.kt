@@ -21,9 +21,12 @@ import com.camlink.app.R
 import com.camlink.app.encoder.H264Encoder
 import com.camlink.app.model.AppSettings
 import com.camlink.app.model.EncoderStatus
+import com.camlink.app.model.PlaceholderKind
 import com.camlink.app.model.StreamState
 import com.camlink.app.preview.MjpegBroadcaster
+import com.camlink.app.preview.PlaceholderCard
 import com.camlink.app.preview.PreviewBridge
+import com.camlink.app.preview.StateCardImages
 import com.camlink.app.record.Mp4Recorder
 import com.camlink.app.record.SnapshotSaver
 import com.camlink.app.server.ControlHandler
@@ -33,6 +36,7 @@ import com.camlink.app.stream.MpegTsMuxer
 import com.camlink.app.stream.UdpStreamer
 import com.camlink.app.stream.rtsp.RtspServer
 import com.camlink.app.stream.rtsp.RtspStreamInfo
+import com.camlink.app.uvc.HdmiSignalReader
 import com.camlink.app.uvc.KotlinUvcBackend
 import com.camlink.app.uvc.UvcNegotiated
 import com.camlink.app.uvc.UvcSource
@@ -40,8 +44,11 @@ import com.camlink.app.uvc.UvcSourceStats
 import com.camlink.app.uvc.UsbDeviceWatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -94,6 +101,16 @@ class StreamService : android.app.Service(), ControlHandler {
     private val opening = AtomicBoolean(false)
 
     private var activeDeviceName: String = ""
+    private var activeDeviceId: Int = -1
+
+    /** MS2109 D7 HDMI-signal flag reader (null while no device is open). */
+    private var signalReader: HdmiSignalReader? = null
+
+    /** Schedules the reader after UVC settles; cancelled on teardown/loss. */
+    private var signalJob: Job? = null
+
+    /** Renders the customizable state card at 10 fps while a placeholder owns the picture. */
+    private var placeholderFeeder: Job? = null
 
     // FPS accounting (decoder thread → status once per second).
     private val frameCounter = AtomicLong(0)
@@ -122,8 +139,12 @@ class StreamService : android.app.Service(), ControlHandler {
                 startAsForeground()
                 // USB attach + permission grant can both fire START for
                 // the same device; a second openPipeline would race the
-                // HTTP/RTSP binds and tear the first one down.
-                if (deviceId != -1 && !pipelineUp.get() &&
+                // HTTP/RTSP binds and tear the first one down. A pipeline
+                // sitting on the no-device screen accepts START as a
+                // resume (the device came back) instead.
+                val resumable = pipelineUp.get() &&
+                    StreamState.stats.value.placeholder == PlaceholderKind.DEVICE_LOST
+                if (deviceId != -1 && (!pipelineUp.get() || resumable) &&
                     opening.compareAndSet(false, true)
                 ) {
                     startPipeline(deviceId)
@@ -167,12 +188,29 @@ class StreamService : android.app.Service(), ControlHandler {
 
     private fun startPipeline(deviceId: Int) {
         mainExecutor.execute {
+            val resume = pipelineUp.get() &&
+                StreamState.stats.value.placeholder == PlaceholderKind.DEVICE_LOST
             try {
-                openPipeline(deviceId)
+                if (resume) openUvc(deviceId) else openPipeline(deviceId)
             } catch (t: Throwable) {
-                Log.e(TAG, "Pipeline start failed", t)
-                StreamState.update { it.copy(lastError = t.message ?: "start failed") }
-                stopPipelineAndSelf()
+                Log.e(TAG, if (resume) "Resume failed" else "Pipeline start failed", t)
+                if (resume && pipelineUp.get() && !tornDown.get()) {
+                    // Cable flapped again mid-resume: stay on the
+                    // no-device screen instead of killing the stream.
+                    StreamState.update {
+                        it.copy(
+                            lastError = t.message ?: "resume failed",
+                            previewing = false,
+                            deviceConnected = false,
+                            placeholder = PlaceholderKind.DEVICE_LOST,
+                        )
+                    }
+                    startPlaceholderFeeder()
+                    updateNotification()
+                } else {
+                    StreamState.update { it.copy(lastError = t.message ?: "start failed") }
+                    stopPipelineAndSelf()
+                }
             } finally {
                 opening.set(false)
             }
@@ -181,29 +219,26 @@ class StreamService : android.app.Service(), ControlHandler {
 
     private fun openPipeline(deviceId: Int) {
         tornDown.set(false)
-        Log.i(TAG, "openPipeline: resolving device id=$deviceId")
+        if (httpServer == null) {
+            startServers()
+        }
+        openUvc(deviceId)
+    }
+
+    /**
+     * Watcher + dashboard + RTSP + recorder: brought up once per service
+     * life. On the no-device screen these all stay bound — that is the
+     * whole point of keep-alive.
+     */
+    private fun startServers() {
         val watcher = UsbDeviceWatcher(this).also { it.register() }
+        // The service owns detach handling now: unplugging must land on
+        // the customizable no-device screen, not tear the stream down.
+        watcher.onDeviceDetached = { id -> onDeviceLost(id) }
+        // Card plugged back in (fresh deviceId after re-enumeration):
+        // resume straight into live video — no End-and-reconnect needed.
+        watcher.onDeviceAttached = { id -> onDeviceReattached(id) }
         usbWatcher = watcher
-        val device: UsbDevice? = watcher.findDevice(deviceId)
-        if (device == null) {
-            Log.w(TAG, "openPipeline: device id=$deviceId not in UsbManager.deviceList " +
-                "(attached=${watcher.devices.value.map { it.deviceId }})")
-            StreamState.update { it.copy(lastError = "USB device disappeared") }
-            stopPipelineAndSelf()
-            return
-        }
-        if (!watcher.hasPermission(device)) {
-            Log.w(TAG, "openPipeline: no USB permission for ${device.deviceName}")
-            StreamState.update { it.copy(lastError = "USB permission not granted") }
-            stopPipelineAndSelf()
-            return
-        }
-
-        activeDeviceName = device.productName?.takeIf { it.isNotBlank() }
-            ?: String.format("VID_%04X&PID_%04X", device.vendorId, device.productId)
-
-        val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
-        val newBackend = KotlinUvcBackend(usbManager, device)
 
         val settings = runBlockingSettings()
 
@@ -241,17 +276,51 @@ class StreamService : android.app.Service(), ControlHandler {
 
         StreamState.update {
             it.copy(
-                deviceName = activeDeviceName,
-                deviceId = deviceId.toString(),
                 httpPort = AppSettings.DEFAULT_HTTP_PORT,
                 httpServerUp = true,
                 rtspPort = settings.rtspPort,
                 rtspUp = true,
+                phoneIpAddress = localIpAddress(),
                 lastError = null
             )
         }
 
         registerBatteryReceiver()
+    }
+
+    /**
+     * Opens the UVC session and attaches it to the pipeline. Used both
+     * for the initial start and to resume from the no-device screen when
+     * the card comes back (possibly under a new deviceId — re-enumeration
+     * hands out fresh ids).
+     */
+    private fun openUvc(deviceId: Int) {
+        val watcher = usbWatcher
+            ?: throw IllegalStateException("USB watcher not registered")
+        Log.i(TAG, "openUvc: resolving device id=$deviceId")
+        val device: UsbDevice = watcher.findDevice(deviceId)
+            ?: throw IllegalStateException(
+                "USB device disappeared (attached=${watcher.devices.value.map { it.deviceId }})"
+            )
+        if (!watcher.hasPermission(device)) {
+            throw IllegalStateException("USB permission not granted")
+        }
+
+        // Defensive: a previous session must be gone before a new one.
+        backend?.let {
+            Log.w(TAG, "openUvc: previous backend still attached — stopping it")
+            it.stop()
+        }
+        backend = null
+
+        activeDeviceId = deviceId
+        activeDeviceName = device.productName?.takeIf { it.isNotBlank() }
+            ?: String.format("VID_%04X&PID_%04X", device.vendorId, device.productId)
+
+        val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        val newBackend = KotlinUvcBackend(usbManager, device)
+
+        val settings = runBlockingSettings()
 
         Log.i(TAG, "Starting UVC session (preferred ${settings.resolution.width}x" +
             "${settings.resolution.height})…")
@@ -261,11 +330,19 @@ class StreamService : android.app.Service(), ControlHandler {
             onStats = ::onUvcStats,
             onError = { t ->
                 Log.e(TAG, "UVC error", t)
-                StreamState.update { s -> s.copy(lastError = t.message ?: "UVC error") }
+                // After a detach the read error is expected — the
+                // no-device screen owns the state, not a red strip.
+                if (backend != null && StreamState.stats.value.placeholder == null) {
+                    StreamState.update { s -> s.copy(lastError = t.message ?: "UVC error") }
+                }
             }
         )
         backend = newBackend
         negotiated = negotiatedResult
+
+        // Leaving the no-device screen: the state card yields to live frames.
+        placeholderFeeder?.cancel()
+        placeholderFeeder = null
 
         pipelineUp.set(true)
         PreviewBridge.gl.onError = { t ->
@@ -274,7 +351,12 @@ class StreamService : android.app.Service(), ControlHandler {
 
         StreamState.update {
             it.copy(
+                deviceName = activeDeviceName,
+                deviceId = deviceId.toString(),
                 previewing = true,
+                deviceConnected = true,
+                placeholder = null,
+                hdmiSignal = null,
                 format = negotiatedResult.format,
                 transfer = negotiatedResult.transfer,
                 resolution = "${negotiatedResult.width}x${negotiatedResult.height}",
@@ -282,9 +364,11 @@ class StreamService : android.app.Service(), ControlHandler {
                 bitrateKbps = settings.bitrateKbps,
                 udpDestinationIp = settings.destinationIp,
                 udpDestinationPort = settings.destinationPort,
-                phoneIpAddress = localIpAddress()
+                phoneIpAddress = localIpAddress(),
+                lastError = null,
             )
         }
+        startSignalReaderLater(device, deviceId)
         updateNotification()
         Log.i(
             TAG,
@@ -293,7 +377,194 @@ class StreamService : android.app.Service(), ControlHandler {
         )
     }
 
+    // ------------------------------------------------------------------
+    // Device loss / HDMI signal / state cards
+    // ------------------------------------------------------------------
+
+    /** Detach broadcast for the device this pipeline owns. */
+    private fun onDeviceLost(deviceId: Int) {
+        if (deviceId != activeDeviceId) return
+        mainExecutor.execute { deviceLostInternal() }
+    }
+
+    /**
+     * The card came back while the no-device screen is up — possibly
+     * under a fresh deviceId, because re-enumeration hands out new ids.
+     * With surviving permission this resumes straight into live video;
+     * without it the RECONNECT button on the no-device screen prompts
+     * for the grant (permission dialog works from any screen).
+     */
+    private fun onDeviceReattached(deviceId: Int) {
+        if (!pipelineUp.get() || tornDown.get()) return
+        if (StreamState.stats.value.placeholder != PlaceholderKind.DEVICE_LOST) return
+        val watcher = usbWatcher ?: return
+        val device = watcher.findDevice(deviceId) ?: return
+        if (!watcher.hasPermission(device)) {
+            Log.i(TAG, "device re-attached without permission — waiting for RECONNECT")
+            return
+        }
+        if (!opening.compareAndSet(false, true)) return
+        Log.i(TAG, "device re-attached with permission — auto-resuming (id=$deviceId)")
+        startPipeline(deviceId)
+    }
+
+    /**
+     * The unplugged path: keep every server and (if running) the encoder
+     * alive and put the customizable no-device card on the picture instead
+     * of exiting — unless the user turned keep-alive off in Settings.
+     */
+    private fun deviceLostInternal() {
+        if (!pipelineUp.get() || tornDown.get()) return
+        if (StreamState.stats.value.placeholder == PlaceholderKind.DEVICE_LOST) return
+
+        if (!runBlockingSettings().keepAliveOnDisconnect) {
+            Log.i(TAG, "Device detached — keep-alive off, tearing down")
+            stopPipelineAndSelf()
+            return
+        }
+        Log.i(TAG, "Device detached — no-device screen up, stream stays alive")
+
+        signalJob?.cancel()
+        signalJob = null
+        signalReader?.stop()
+        signalReader = null
+        backend?.stop()
+        backend = null
+
+        StreamState.update {
+            it.copy(
+                previewing = false,
+                deviceConnected = false,
+                placeholder = PlaceholderKind.DEVICE_LOST,
+                hdmiSignal = null,
+                measuredFps = 0.0,
+                lastError = null, // the missing cable IS the state now
+            )
+        }
+        startPlaceholderFeeder()
+        updateNotification()
+    }
+
+    private fun startSignalReaderLater(device: UsbDevice, deviceId: Int) {
+        signalJob?.cancel()
+        // Give UVC time to negotiate and deliver its first frames: on a
+        // freshly powered card the vendor-command probe used to collide
+        // with session setup and the first connect came up black.
+        signalJob = serviceScope.launch {
+            delay(SIGNAL_READER_DELAY_MS)
+            if (!pipelineUp.get() || tornDown.get()) return@launch
+            if (StreamState.stats.value.placeholder != null) return@launch
+            if (StreamState.stats.value.deviceId != deviceId.toString()) return@launch
+            startSignalReader(device)
+        }
+    }
+
+    private fun startSignalReader(device: UsbDevice) {
+        signalReader?.stop()
+        val reader = HdmiSignalReader(this)
+        reader.onSignal = { present, baseline -> onHdmiSignal(present, baseline) }
+        reader.onUnavailable = { reason ->
+            Log.i(TAG, "HDMI signal unavailable: $reason")
+            StreamState.update { it.copy(hdmiSignal = null) }
+        }
+        reader.start(device)
+        signalReader = reader
+    }
+
+    /**
+     * Debounced flag transition (or baseline): record the signal state
+     * always — the HUD/dashboard badge is informational — and swap the
+     * picture for the customizable no-signal card when it drops, if the
+     * user enabled that in Settings.
+     */
+    private fun onHdmiSignal(present: Boolean, baseline: Boolean) {
+        mainExecutor.execute {
+            if (!pipelineUp.get() || tornDown.get()) return@execute
+            if (StreamState.stats.value.placeholder == PlaceholderKind.DEVICE_LOST) return@execute
+            Log.i(TAG, "HDMI signal=$present baseline=$baseline")
+            StreamState.update { it.copy(hdmiSignal = present) }
+            val want = if (present) null else PlaceholderKind.NO_SIGNAL
+            if (StreamState.stats.value.placeholder == want) return@execute
+            if (present) {
+                StreamState.update { it.copy(placeholder = null) }
+                Log.i(TAG, "HDMI signal present — live picture resumes")
+            } else if (runBlockingSettings().noSignalPlaceholder) {
+                StreamState.update { it.copy(placeholder = PlaceholderKind.NO_SIGNAL) }
+                startPlaceholderFeeder()
+                Log.i(TAG, "HDMI signal absent — no-signal card up")
+            }
+        }
+    }
+
+    /**
+     * Keeps the state card on every surface: re-renders the slate when
+     * its message/color/size changes and pushes it at 10 fps through the
+     * normal frame path, so preview, MJPEG and the encoder (OBS) all show
+     * the same card and the transport never starves.
+     */
+    private fun startPlaceholderFeeder() {
+        if (placeholderFeeder?.isActive == true) return
+        placeholderFeeder = serviceScope.launch {
+            var cached: Bitmap? = null
+            var cacheKey: String? = null
+            var banner: Bitmap? = null
+            var bannerKey: String? = null
+            while (isActive) {
+                val kind = StreamState.stats.value.placeholder ?: break
+                val s = runCatching { appSettings.current() }.getOrNull() ?: break
+                // Settings flipped off while the card was up: yield now.
+                if (kind == PlaceholderKind.NO_SIGNAL && !s.noSignalPlaceholder) {
+                    StreamState.update { it.copy(placeholder = null) }
+                    break
+                }
+                if (kind == PlaceholderKind.DEVICE_LOST && !s.keepAliveOnDisconnect) {
+                    stopPipelineAndSelf()
+                    break
+                }
+                val message = when (kind) {
+                    PlaceholderKind.DEVICE_LOST -> s.noDeviceMessage
+                    PlaceholderKind.NO_SIGNAL -> s.noSignalMessage
+                }
+                val color = when (kind) {
+                    PlaceholderKind.DEVICE_LOST -> s.noDeviceColor
+                    PlaceholderKind.NO_SIGNAL -> s.noSignalColor
+                }
+                // Banner image (if any) is keyed on its file timestamp:
+                // a re-picked image invalidates the cached decode.
+                val bannerFile = StateCardImages.fileFor(this@StreamService, kind)
+                val bKey = "${kind}|${bannerFile.lastModified()}"
+                if (bKey != bannerKey) {
+                    banner = if (bannerFile.exists()) {
+                        StateCardImages.load(this@StreamService, kind, s.resolution.width)
+                    } else {
+                        null
+                    }
+                    bannerKey = bKey
+                }
+                val key = "$kind|$message|$color|${s.resolution.width}x${s.resolution.height}|$bKey"
+                val bitmap = if (key == cacheKey && cached?.isRecycled == false) {
+                    cached!!
+                } else {
+                    PlaceholderCard.render(
+                        message, color, s.resolution.width, s.resolution.height, banner,
+                    ).also { cached = it; cacheKey = key }
+                }
+                submitFrame(bitmap)
+                delay(FEED_INTERVAL_MS)
+            }
+        }
+    }
+
     private fun onCameraFrame(frame: Bitmap) {
+        // While a state card owns the picture, live frames are dropped:
+        // the feeder renders the card through submitFrame instead, so the
+        // slate never flickers against video.
+        if (StreamState.stats.value.placeholder != null) return
+        submitFrame(frame)
+    }
+
+    /** One frame onto every surface: preview, encoder input and MJPEG. */
+    private fun submitFrame(frame: Bitmap) {
         PreviewBridge.latestFrame = frame
         PreviewBridge.gl.submitFrame(frame)
         mjpeg?.onFrame(frame)
@@ -332,6 +603,13 @@ class StreamService : android.app.Service(), ControlHandler {
         if (!tornDown.compareAndSet(false, true)) return
         stopStreamInternal()
 
+        signalJob?.cancel()
+        signalJob = null
+        signalReader?.stop()
+        signalReader = null
+        placeholderFeeder?.cancel()
+        placeholderFeeder = null
+
         backend?.stop()
         backend = null
 
@@ -355,7 +633,10 @@ class StreamService : android.app.Service(), ControlHandler {
                 rtspUp = false,
                 rtspClients = 0,
                 httpServerUp = false,
-                measuredFps = 0.0
+                measuredFps = 0.0,
+                placeholder = null,
+                hdmiSignal = null,
+                deviceConnected = false,
             )
         }
         PipelineControl.unregister(this)
@@ -711,10 +992,16 @@ class StreamService : android.app.Service(), ControlHandler {
         if (!pipelineUp.get()) return
         val s = StreamState.stats.value
         val text = buildString {
-            append(s.deviceName.ifEmpty { "USB video" })
+            when (s.placeholder) {
+                PlaceholderKind.DEVICE_LOST -> append("No device · stream up")
+                PlaceholderKind.NO_SIGNAL -> append("No HDMI signal")
+                null -> {
+                    append(s.deviceName.ifEmpty { "USB video" })
+                    if (!s.streaming && !s.recording) append(" · preview")
+                }
+            }
             if (s.streaming) append(" · STREAMING")
             if (s.recording) append(" · REC")
-            if (!s.streaming && !s.recording) append(" · preview")
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
         runCatching { nm.notify(NOTIFICATION_ID, buildNotification(text)) }
@@ -726,6 +1013,12 @@ class StreamService : android.app.Service(), ControlHandler {
         private const val ACTION_STOP = "com.camlink.app.action.STOP"
         private const val EXTRA_DEVICE_ID = "device_id"
         private const val NOTIFICATION_ID = 42
+
+        /** Cadence of the state-card feed: keeps preview/encoder/MJPEG alive. */
+        private const val FEED_INTERVAL_MS = 100L
+
+        /** Let UVC negotiate its first frames before probing vendor commands. */
+        private const val SIGNAL_READER_DELAY_MS = 2_500L
 
         /** Starts the foreground pipeline for the given USB device. */
         fun start(context: Context, deviceId: Int) {

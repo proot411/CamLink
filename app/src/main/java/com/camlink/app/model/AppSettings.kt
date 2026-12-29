@@ -1,6 +1,7 @@
 package com.camlink.app.model
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -50,7 +51,19 @@ data class StreamSettings(
     val keyFrameIntervalSeconds: Int,
     val mjpegQuality: Int,
     val mjpegResolution: MjpegResolutionPreset,
-    val rtspPort: Int
+    val rtspPort: Int,
+    /** Text on the customizable card shown when the USB device unplugs. */
+    val noDeviceMessage: String,
+    /** ARGB text color of the no-device card. */
+    val noDeviceColor: Int,
+    /** Text on the customizable card shown when HDMI signal is absent. */
+    val noSignalMessage: String,
+    /** ARGB text color of the no-signal card. */
+    val noSignalColor: Int,
+    /** Unplug → show the no-device card and keep the stream alive. */
+    val keepAliveOnDisconnect: Boolean,
+    /** HDMI signal lost → show the no-signal card over the picture. */
+    val noSignalPlaceholder: Boolean,
 )
 
 /**
@@ -69,6 +82,12 @@ class AppSettings(private val context: Context) {
         val MJPEG_QUALITY = intPreferencesKey("mjpeg_quality")
         val MJPEG_RESOLUTION = stringPreferencesKey("mjpeg_resolution")
         val RTSP_PORT = intPreferencesKey("rtsp_port")
+        val NO_DEVICE_MESSAGE = stringPreferencesKey("no_device_message")
+        val NO_DEVICE_COLOR = intPreferencesKey("no_device_color")
+        val NO_SIGNAL_MESSAGE = stringPreferencesKey("no_signal_message")
+        val NO_SIGNAL_COLOR = intPreferencesKey("no_signal_color")
+        val KEEP_ALIVE = booleanPreferencesKey("keep_alive_on_disconnect")
+        val NO_SIGNAL_PLACEHOLDER = booleanPreferencesKey("no_signal_placeholder")
     }
 
     companion object {
@@ -88,6 +107,24 @@ class AppSettings(private val context: Context) {
         const val MAX_MJPEG_QUALITY = 100
         const val MIN_RTSP_PORT = 1024
         const val MAX_RTSP_PORT = 65535
+
+        // State-card defaults. Colors are ARGB ints; red for no-signal
+        // matches the dashboard's error/REC language, neutral white for
+        // the no-device slate.
+        const val DEFAULT_NO_DEVICE_MESSAGE = "No capture device connected"
+        const val DEFAULT_NO_DEVICE_COLOR = 0xFFE6EDF3.toInt()
+        const val DEFAULT_NO_SIGNAL_MESSAGE = "No HDMI signal"
+        const val DEFAULT_NO_SIGNAL_COLOR = 0xFFFF3B30.toInt()
+        const val DEFAULT_KEEP_ALIVE = true
+        const val DEFAULT_NO_SIGNAL_PLACEHOLDER = true
+
+        /** Text-color presets offered in Settings; identity palette only. */
+        val PLACEHOLDER_COLOR_PRESETS = linkedMapOf(
+            "White" to 0xFFE6EDF3.toInt(),
+            "Signal green" to 0xFF00E5A0.toInt(),
+            "REC red" to 0xFFFF3B30.toInt(),
+            "Muted" to 0xFF8B949E.toInt(),
+        )
     }
 
     val settingsFlow: Flow<StreamSettings> = context.dataStore.data.map { prefs ->
@@ -99,7 +136,13 @@ class AppSettings(private val context: Context) {
             keyFrameIntervalSeconds = prefs[Keys.KEYFRAME_INTERVAL] ?: DEFAULT_KEYFRAME_INTERVAL_SECONDS,
             mjpegQuality = prefs[Keys.MJPEG_QUALITY] ?: DEFAULT_MJPEG_QUALITY,
             mjpegResolution = MjpegResolutionPreset.fromNameOrDefault(prefs[Keys.MJPEG_RESOLUTION]),
-            rtspPort = prefs[Keys.RTSP_PORT] ?: DEFAULT_RTSP_PORT
+            rtspPort = prefs[Keys.RTSP_PORT] ?: DEFAULT_RTSP_PORT,
+            noDeviceMessage = prefs[Keys.NO_DEVICE_MESSAGE] ?: DEFAULT_NO_DEVICE_MESSAGE,
+            noDeviceColor = prefs[Keys.NO_DEVICE_COLOR] ?: DEFAULT_NO_DEVICE_COLOR,
+            noSignalMessage = prefs[Keys.NO_SIGNAL_MESSAGE] ?: DEFAULT_NO_SIGNAL_MESSAGE,
+            noSignalColor = prefs[Keys.NO_SIGNAL_COLOR] ?: DEFAULT_NO_SIGNAL_COLOR,
+            keepAliveOnDisconnect = prefs[Keys.KEEP_ALIVE] ?: DEFAULT_KEEP_ALIVE,
+            noSignalPlaceholder = prefs[Keys.NO_SIGNAL_PLACEHOLDER] ?: DEFAULT_NO_SIGNAL_PLACEHOLDER,
         )
     }
 
@@ -113,7 +156,13 @@ class AppSettings(private val context: Context) {
         keyFrameIntervalSeconds: Int? = null,
         mjpegQuality: Int? = null,
         mjpegResolution: MjpegResolutionPreset? = null,
-        rtspPort: Int? = null
+        rtspPort: Int? = null,
+        noDeviceMessage: String? = null,
+        noDeviceColor: Int? = null,
+        noSignalMessage: String? = null,
+        noSignalColor: Int? = null,
+        keepAliveOnDisconnect: Boolean? = null,
+        noSignalPlaceholder: Boolean? = null,
     ) {
         context.dataStore.edit { prefs ->
             destinationIp?.let { prefs[Keys.DEST_IP] = it }
@@ -124,6 +173,12 @@ class AppSettings(private val context: Context) {
             mjpegQuality?.let { prefs[Keys.MJPEG_QUALITY] = it.coerceIn(MIN_MJPEG_QUALITY, MAX_MJPEG_QUALITY) }
             mjpegResolution?.let { prefs[Keys.MJPEG_RESOLUTION] = it.name }
             rtspPort?.let { prefs[Keys.RTSP_PORT] = it.coerceIn(MIN_RTSP_PORT, MAX_RTSP_PORT) }
+            noDeviceMessage?.let { prefs[Keys.NO_DEVICE_MESSAGE] = it.take(120) }
+            noDeviceColor?.let { prefs[Keys.NO_DEVICE_COLOR] = it }
+            noSignalMessage?.let { prefs[Keys.NO_SIGNAL_MESSAGE] = it.take(120) }
+            noSignalColor?.let { prefs[Keys.NO_SIGNAL_COLOR] = it }
+            keepAliveOnDisconnect?.let { prefs[Keys.KEEP_ALIVE] = it }
+            noSignalPlaceholder?.let { prefs[Keys.NO_SIGNAL_PLACEHOLDER] = it }
         }
     }
 }

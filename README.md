@@ -25,6 +25,33 @@ Device list with USB permission state:
 
 ![CamLink device list](docs/device-list.png)
 
+### State cards
+
+Unplugging the capture card doesn't end the stream: the picture swaps to a
+customizable **no-device card** while preview, UDP/RTSP and the dashboard
+stay live — replug (or tap **Reconnect**) to resume. The same mechanism
+shows a **no-signal card** when the capture card's HDMI input goes dark
+(MS2109 D7 firmware flag read over USB, no root). Both cards take an
+uploaded banner image with the text as fallback:
+
+![No-device card on the phone](docs/capture-disconnected.png)
+
+![No-signal card on the phone](docs/capture-no-signal.png)
+
+OBS sees the same cards — the stream never drops when the source does:
+
+![No-device card in OBS](docs/capture-disconnect-obs.png)
+
+![No-signal banner in OBS](docs/capture-no-signal-obs.png)
+
+Settings sheet: encoder/bitrate/UDP/RTSP, plus the **STATE CARDS** section
+(toggles, messages, color chips, banner upload) — reachable from the main
+screen with no device attached:
+
+![Settings sheet — encoder and destinations](docs/Phone-Menu-top.png)
+
+![Settings sheet — state cards](docs/Phone-Menu-bottom.png)
+
 ```
 USB webcam / HDMI capture card
         │  UVC (isochronous + bulk)
@@ -80,6 +107,8 @@ Requires a USB host port (USB-C) and Android 8.0+ (minSdk 26).
 ./gradlew lintDebug
 ```
 
+A prebuilt debug APK is committed at [`releases/CamLink-debug.apk`](releases/CamLink-debug.apk).
+
 JDK 17 and an Android SDK (API 35) are required. The native ISO transport
 (`third_party/android-usb-iso`) ships prebuilt `libusb_iso.so` for arm64-v8a,
 armeabi-v7a and x86_64; to rebuild it from source see
@@ -91,9 +120,13 @@ armeabi-v7a and x86_64; to rebuild it from source see
 ```
 app/src/main/java/com/camlink/app/
 ├── uvc/          UvcSource interface, USB device watcher/permissions,
-│                 kotlin-uvc-camera backend (swappable for saki4510t)
+│                 kotlin-uvc-camera backend (swappable for saki4510t),
+│                 HdmiSignalReader + SignalDebouncer (MS2109 D7 HDMI
+│                 flag over usbfs — no root)
 ├── preview/      GlPipeline (EGL: preview + encoder input surface),
-│                 MjpegBroadcaster (dashboard preview), PreviewBridge
+│                 MjpegBroadcaster (dashboard preview), PreviewBridge,
+│                 PlaceholderCard (state-card bitmaps), StateCardImages
+│                 (banner image import/store)
 ├── encoder/      H264Encoder (MediaCodec, surface input), NalUnitParser
 ├── stream/       MpegTsMuxer (H.264 → MPEG-TS), UdpStreamer (7×188B
 │                 datagrams), rtsp/ (RTSP server, RTP packetizer, SDP)
@@ -130,8 +163,10 @@ CamLink itself is MIT — see [LICENSE](LICENSE).
 
 Verified end-to-end on real hardware: **Macrosilicon MS2109 HDMI capture
 card** (bulk, 1080p) → phone preview → UDP MPEG-TS → OBS at 30 fps, plus
-the RTSP path (ffprobe) and the web dashboard. Unit tests cover the
-pure-JVM parts (RTSP handshake/session, RTP packetizer, SDP builder).
+the RTSP path (ffprobe) and the web dashboard. The keep-alive state cards
+(no-device / no-signal) are verified on the same card, on the phone and
+in OBS (see Demo). Unit tests cover the pure-JVM parts (RTSP
+handshake/session, RTP packetizer, SDP builder, HDMI-signal debouncer).
 
 Note for Android 13+: the OS gates USB *video* devices behind the
 **CAMERA** runtime permission — CamLink requests it on first launch;

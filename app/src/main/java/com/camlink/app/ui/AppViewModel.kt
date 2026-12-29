@@ -2,21 +2,26 @@ package com.camlink.app.ui
 
 import android.app.Application
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.camlink.app.model.AppSettings
 import com.camlink.app.model.LiveStats
+import com.camlink.app.model.PlaceholderKind
 import com.camlink.app.model.ResolutionPreset
 import com.camlink.app.model.StreamSettings
 import com.camlink.app.model.StreamState
+import com.camlink.app.preview.StateCardImages
 import com.camlink.app.server.PipelineControl
 import com.camlink.app.service.StreamService
 import com.camlink.app.uvc.UvcDeviceInfo
 import com.camlink.app.uvc.UsbDeviceWatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Single owner of everything both screens talk to: USB discovery, the
@@ -67,13 +72,9 @@ class AppViewModel(private val app: Application) : ViewModel() {
             }
         }
 
-        // Unplugging the camera that is on screen ends the preview.
-        watcher.onDeviceDetached = { deviceId ->
-            val current = StreamState.stats.value
-            if (current.previewing && current.deviceId == deviceId.toString()) {
-                StreamService.stop(app)
-            }
-        }
+        // Device detach is handled inside StreamService: the pipeline
+        // swaps to the customizable no-device screen (keep-alive) or
+        // tears down per Settings. This watcher only refreshes the list.
 
         viewModelScope.launch {
             appSettings.settingsFlow.collect { _settings.value = it }
@@ -129,6 +130,29 @@ class AppViewModel(private val app: Application) : ViewModel() {
     fun connect(deviceId: Int) {
         clearError()
         StreamService.start(app, deviceId)
+    }
+
+    /**
+     * RECONNECT on the no-device screen: resumes into live video when
+     * permission survived the replug, otherwise opens the USB grant
+     * dialog (its result callback starts the pipeline).
+     */
+    fun reconnect() {
+        clearError()
+        watcher.refresh()
+        val info = watcher.devices.value.firstOrNull()
+        val device = info?.let { watcher.findDevice(it.deviceId) }
+        if (info == null || device == null) {
+            StreamState.update {
+                it.copy(lastError = "No capture device attached — check the cable")
+            }
+            return
+        }
+        if (info.hasPermission) {
+            StreamService.start(app, info.deviceId)
+        } else {
+            watcher.requestPermission(device)
+        }
     }
 
     /** Shows the system USB permission dialog for [deviceId]. */
@@ -241,5 +265,68 @@ class AppViewModel(private val app: Application) : ViewModel() {
     fun setMjpegQuality(quality: Int) {
         PipelineControl.setMjpegQuality(quality)
         viewModelScope.launch { appSettings.update(mjpegQuality = quality) }
+    }
+
+    // ------------------------------------------------------------------
+    // State-card customization — persisted only; the state-card feeder
+    // re-reads settings every tick, so changes show up within ~100 ms.
+    // ------------------------------------------------------------------
+
+    fun setNoDeviceMessage(message: String) {
+        viewModelScope.launch { appSettings.update(noDeviceMessage = message) }
+    }
+
+    fun setNoDeviceColor(color: Int) {
+        viewModelScope.launch { appSettings.update(noDeviceColor = color) }
+    }
+
+    fun setNoSignalMessage(message: String) {
+        viewModelScope.launch { appSettings.update(noSignalMessage = message) }
+    }
+
+    fun setNoSignalColor(color: Int) {
+        viewModelScope.launch { appSettings.update(noSignalColor = color) }
+    }
+
+    fun setKeepAliveOnDisconnect(enabled: Boolean) {
+        viewModelScope.launch { appSettings.update(keepAliveOnDisconnect = enabled) }
+    }
+
+    fun setNoSignalPlaceholder(enabled: Boolean) {
+        viewModelScope.launch { appSettings.update(noSignalPlaceholder = enabled) }
+    }
+
+    // ------------------------------------------------------------------
+    // State-card banner images. The card shows the image when set and
+    // falls back to the customizable text when cleared — one slot each.
+    // ------------------------------------------------------------------
+
+    /** Bumped after import/clear so open sheets refresh their state. */
+    private val _bannerTick = MutableStateFlow(0)
+    val bannerTick: StateFlow<Int> = _bannerTick
+
+    /** Last import failure, surfaced once in the sheet. */
+    private val _bannerError = MutableStateFlow<String?>(null)
+    val bannerError: StateFlow<String?> = _bannerError
+
+    fun hasBanner(kind: PlaceholderKind): Boolean = StateCardImages.exists(app, kind)
+
+    /** Copies the picked image into app storage (IO on a background dispatcher). */
+    fun importBanner(kind: PlaceholderKind, uri: Uri, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                StateCardImages.import(app, kind, uri)
+            }
+            _bannerError.value = error
+            if (error == null) _bannerTick.value++
+            onDone(error)
+        }
+    }
+
+    fun clearBanner(kind: PlaceholderKind) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { StateCardImages.clear(app, kind) }
+            _bannerTick.value++
+        }
     }
 }

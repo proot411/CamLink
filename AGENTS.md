@@ -40,10 +40,14 @@ Wireless debugging → pair with `adb pair <ip>:<port> <code>`, then
 app/src/main/java/com/camlink/app/
 ├── uvc/          UvcSource interface (backend-swappable), UsbDeviceWatcher
 │                 (discovery + permission dance), KotlinUvcBackend
-│                 (wraps vendored kotlin-uvc-camera → Bitmap frames)
+│                 (wraps vendored kotlin-uvc-camera → Bitmap frames),
+│                 HdmiSignalReader + SignalDebouncer (MS2109 D7 HDMI-signal
+│                 flag over usbfs; debouncer is pure JVM with unit tests)
 ├── preview/      GlPipeline/GlRenderer (EGL: preview surface + encoder
 │                 input surface, letterboxed, frame-conflated),
-│                 MjpegBroadcaster (dashboard), PreviewBridge (UI↔GL singleton)
+│                 MjpegBroadcaster (dashboard), PreviewBridge (UI↔GL singleton),
+│                 PlaceholderCard (state-card bitmap renderer),
+│                 StateCardImages (banner image import/store in filesDir)
 ├── encoder/      H264Encoder (MediaCodec surface-input), NalUnitParser
 ├── stream/       MpegTsMuxer (H.264→TS), UdpStreamer (7×188B datagrams),
 │                 rtsp/ (RtspServer, RtpPacketizer, SdpBuilder, RtspSession)
@@ -103,9 +107,28 @@ Data flow: `UVC device → Bitmaps → GlPipeline ─┬→ preview (UI SurfaceV
    `stop()` releases everything (no separate `release()`); Listener has
    `onCodecConfig / onOutputFormatChanged / onAccessUnit / onEncoderError`.
 7. **Unstable OTG cables re-enumerate the device** (deviceId changes
-   2002↔2003). The app recovers: detach ends the preview, reattach
-   relaunches, late permission grants auto-start via the
+   2002↔2003). The app recovers: detach lands on the keep-alive
+   no-device card — **StreamService owns detach** (`usbWatcher
+   .onDeviceDetached`), the AppViewModel watcher only refreshes the
+   list — reattach auto-resumes when permission survives (fresh
+   deviceId), otherwise the **Reconnect** button on the no-device
+   screen re-prompts; late permission grants auto-start via the
    `AppViewModel` transition watcher.
+8. **`BitmapFactory.decodeStream()` returns null on a bounds-only pass**
+   (`inJustDecodeBounds = true`): only the `out*` fields get filled.
+   Treating that null as a decode failure made *every* banner image pick
+   fail with "could not read the picked image". Only the real decode's
+   null means failure.
+9. **State-card frames**: while `StreamState.placeholder != null` the
+   service drops real camera frames and the 100 ms feeder renders
+   `PlaceholderCard` bitmaps through `submitFrame` — otherwise 30 fps
+   video flickers the card away. The feeder re-reads settings every
+   tick; its cache key is kind|message|color|canvas|banner-mtime, so
+   edits and re-picked banners show within ~100 ms.
+10. **HDMI signal reader starts 2.5 s after the preview** (`SIGNAL_READER_DELAY_MS`),
+    never at open: probing the card's vendor HID channel while UVC is
+    still negotiating can black out a freshly powered first connect.
+    It also only claims the HID/vendor interface — never a video one.
 
 ## Design identity (locked — deslopify audit rules)
 

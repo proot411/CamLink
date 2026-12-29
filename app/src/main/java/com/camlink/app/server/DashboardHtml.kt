@@ -346,6 +346,8 @@ object DashboardHtml {
   <section class="card" aria-label="Status">
     <h2>Status</h2>
     <div class="row"><span class="k">Device</span><span class="v" id="s-device">&mdash;</span></div>
+    <div class="row"><span class="k">HDMI signal</span><span class="v" id="s-signal">&mdash;</span></div>
+    <div class="row"><span class="k">Source</span><span class="v" id="s-source">&mdash;</span></div>
     <div class="row"><span class="k">Format / transfer</span><span class="v" id="s-format">&mdash;</span></div>
     <div class="row"><span class="k">Resolution</span><span class="v" id="s-resolution">&mdash;</span></div>
     <div class="row"><span class="k">Target / measured FPS</span><span class="v" id="s-fps">&mdash;</span></div>
@@ -543,6 +545,10 @@ object DashboardHtml {
       setBadge('REC', 'rec');
     } else if (enc === 'ERROR') {
       setBadge('ERROR', 'bad');
+    } else if (s.placeholder === 'device_lost') {
+      setBadge('NO DEVICE', 'bad');
+    } else if (s.placeholder === 'no_signal') {
+      setBadge('NO SIGNAL', 'bad');
     } else {
       setBadge('STOPPED', 'bad');
     }
@@ -550,6 +556,18 @@ object DashboardHtml {
     /* --- status rows --- */
     var device = str(s.device_name, '') || str(s.device_id, '') || '—';
     setText('s-device', device);
+
+    var sig = s.hdmi_signal;
+    var sigEl = byId('s-signal');
+    if (sigEl) {
+      sigEl.textContent = sig === true ? 'present' : sig === false ? 'absent' : 'unknown';
+      sigEl.classList.toggle('err', sig === false);
+    }
+    setText('s-source',
+      s.placeholder === 'device_lost' ? 'state card · no device'
+        : s.placeholder === 'no_signal' ? 'state card · no signal'
+        : (s.previewing === false ? 'idle' : 'live'));
+
     setText('s-format', str(s.format, '—') + ' / ' + str(s.transfer, '—'));
     setText('s-resolution', str(s.resolution, '—'));
     setText('s-fps',
@@ -597,7 +615,8 @@ object DashboardHtml {
     }
 
     /* --- preview meta line --- */
-    var pv = s.previewing === false ? 'idle' : 'live';
+    var pv = s.placeholder ? 'state card'
+      : (s.previewing === false ? 'idle' : 'live');
     setText('preview-meta',
       str(s.mjpeg_resolution, '—') + ' · q' + Math.round(num(s.mjpeg_quality, 0)) + ' · ' + pv);
 

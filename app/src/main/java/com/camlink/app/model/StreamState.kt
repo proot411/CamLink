@@ -7,6 +7,13 @@ import kotlinx.coroutines.flow.update
 enum class EncoderStatus { IDLE, STARTING, RUNNING, ERROR, STOPPED }
 
 /**
+ * Which customizable state card currently owns the picture (preview,
+ * MJPEG and — when the stream is up — the encoder output). `null` means
+ * live camera frames are flowing.
+ */
+enum class PlaceholderKind { DEVICE_LOST, NO_SIGNAL }
+
+/**
  * Snapshot of everything the pipeline is doing. [StreamState] is the
  * single source of truth: the StreamService writes, the Compose UI and
  * the embedded HTTP dashboard (GET /api/status) both read.
@@ -16,6 +23,16 @@ data class LiveStats(
     val streaming: Boolean = false,
     /** True while a UVC device is open and delivering preview frames. */
     val previewing: Boolean = false,
+    /**
+     * HDMI signal state from the capture card's vendor HID flag
+     * (MS2109 D7: IRAM 0x20 bit 4, debounced). `null` = unknown —
+     * reader not running, read failed, or a non-D7 card.
+     */
+    val hdmiSignal: Boolean? = null,
+    /** False once the open device unplugged (the no-device screen). */
+    val deviceConnected: Boolean = false,
+    /** Non-null while a state card replaces the live picture. */
+    val placeholder: PlaceholderKind? = null,
     val encoderStatus: EncoderStatus = EncoderStatus.IDLE,
     val deviceName: String = "",
     val deviceId: String = "",

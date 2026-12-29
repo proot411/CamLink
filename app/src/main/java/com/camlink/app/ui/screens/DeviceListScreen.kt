@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,6 +76,10 @@ fun DeviceListScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
     var dismissedError by remember { mutableStateOf<String?>(null) }
     val pipelineError = stats.lastError
 
+    // Settings live here too: the state-card customization and the
+    // firmware link must be reachable with no device attached.
+    var settingsOpen by remember { mutableStateOf(false) }
+
     // A cleared pipeline (null error) re-arms dismissal so the same
     // failure shows again on the next attempt.
     LaunchedEffect(pipelineError) {
@@ -116,18 +121,32 @@ fun DeviceListScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
             .background(Background)
             .padding(horizontal = 16.dp, vertical = 16.dp),
     ) {
-        Text(
-            text = "CamLink",
-            fontSize = 20.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = TextPrimary,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = "USB VIDEO \u2192 OBS",
-            style = MonoStyle.copy(fontSize = 11.sp, letterSpacing = 1.4.sp),
-            color = TextMuted,
-        )
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column {
+                Text(
+                    text = "CamLink",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "USB VIDEO \u2192 OBS",
+                    style = MonoStyle.copy(fontSize = 11.sp, letterSpacing = 1.4.sp),
+                    color = TextMuted,
+                )
+            }
+            TooltipIconButton(
+                label = "Settings",
+                icon = Icons.Filled.Settings,
+                onClick = { settingsOpen = true },
+                tint = TextPrimary,
+            )
+        }
         Spacer(Modifier.height(14.dp))
         Hairline()
         Spacer(Modifier.height(12.dp))
@@ -186,6 +205,10 @@ fun DeviceListScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
             color = TextMuted,
             maxLines = 1,
         )
+    }
+
+    if (settingsOpen) {
+        SettingsSheet(viewModel = viewModel, onDismiss = { settingsOpen = false })
     }
 }
 

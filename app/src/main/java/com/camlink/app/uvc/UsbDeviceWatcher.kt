@@ -38,6 +38,10 @@ class UsbDeviceWatcher(context: Context) {
     @Volatile
     var onDeviceDetached: ((deviceId: Int) -> Unit)? = null
 
+    /** Invoked when a (possibly re-enumerated) device shows up. */
+    @Volatile
+    var onDeviceAttached: ((deviceId: Int) -> Unit)? = null
+
     private var registered = false
 
     private val receiver = object : BroadcastReceiver() {
@@ -61,6 +65,13 @@ class UsbDeviceWatcher(context: Context) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     android.util.Log.i("UsbDeviceWatcher", "USB device attached")
                     refresh()
+                    val attached = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    }
+                    attached?.let { onDeviceAttached?.invoke(it.deviceId) }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val device: UsbDevice? = if (Build.VERSION.SDK_INT >= 33) {
