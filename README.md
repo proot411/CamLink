@@ -99,6 +99,20 @@ local — there is no cloud component.
 
 Requires a USB host port (USB-C) and Android 8.0+ (minSdk 26).
 
+### Capture card firmware
+
+HDMI-signal detection — the SIGNAL badge, the no-signal card and the
+dashboard's signal row — reads the status flag exposed by the author's
+capture-card firmware mod:
+[**ms2109-d7-hdmi-led**](https://github.com/proot411/ms2109-d7-hdmi-led)
+(LED & HDMI-signal EEPROM mod for the MS2109 D7 family, with its flash
+guide and host tools). CamLink speaks the same protocol those tools use
+— vendor HID command `0xB5` reading IRAM `0x20`, chip-id gated and
+debounced — directly over usbfs from the phone, so no root and no
+PC-side tooling are involved. Cards on stock firmware report the signal
+state as *unknown* and everything else works unchanged. The link is
+also in-app: Settings → CAPTURE CARD FIRMWARE.
+
 ## Building
 
 ```bash
