@@ -23,6 +23,7 @@ import com.camlink.app.model.AppSettings
 import com.camlink.app.model.EncoderStatus
 import com.camlink.app.model.PlaceholderKind
 import com.camlink.app.model.StreamState
+import com.camlink.app.model.StreamSettings
 import com.camlink.app.preview.MjpegBroadcaster
 import com.camlink.app.preview.PlaceholderCard
 import com.camlink.app.preview.PreviewBridge
@@ -130,6 +131,14 @@ class StreamService : android.app.Service(), ControlHandler {
         super.onCreate()
         appSettings = AppSettings(this)
         PipelineControl.register(this)
+
+        // SERVICES switches apply live: every settings emission diffs the
+        // three outputs and starts/stops them on the pipeline thread.
+        // While the pipeline is down the flags just persist; the next
+        // startServers() honors them.
+        serviceScope.launch {
+            appSettings.settingsFlow.collect { applyServiceToggles(it) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -243,18 +252,61 @@ class StreamService : android.app.Service(), ControlHandler {
         val settings = runBlockingSettings()
 
         // HTTP dashboard first: its control surface should exist before
-        // anything can go wrong with the camera.
+        // anything can go wrong with the camera — unless the user turned
+        // it off in Settings.
+        if (settings.dashboardEnabled) {
+            startDashboard(settings)
+        } else {
+            Log.i(TAG, "Web dashboard disabled in Settings — skipping :${AppSettings.DEFAULT_HTTP_PORT}")
+        }
+        if (settings.rtspEnabled) {
+            startRtspServer(settings)
+        } else {
+            Log.i(TAG, "RTSP disabled in Settings — skipping port ${settings.rtspPort}")
+        }
+
+        recorder = Mp4Recorder(this)
+
+        StreamState.update {
+            it.copy(
+                httpPort = AppSettings.DEFAULT_HTTP_PORT,
+                httpServerUp = httpServer != null,
+                rtspPort = settings.rtspPort,
+                rtspUp = rtspServer != null,
+                phoneIpAddress = localIpAddress(),
+                lastError = null
+            )
+        }
+
+        registerBatteryReceiver()
+    }
+
+    /** Brings up the dashboard HTTP server with its MJPEG broadcaster. */
+    private fun startDashboard(settings: StreamSettings) {
+        if (httpServer != null) return
         val server = HttpServer(settingsHttpPort(), appSettings, this)
         server.start()
         httpServer = server
-        Log.i(TAG, "HTTP dashboard listening on :${AppSettings.DEFAULT_HTTP_PORT}")
-
-        val broadcaster = MjpegBroadcaster(server).also {
+        mjpeg = MjpegBroadcaster(server).also {
             it.setQuality(settings.mjpegQuality)
             it.setResolution(settings.mjpegResolution.width, settings.mjpegResolution.height)
         }
-        mjpeg = broadcaster
+        Log.i(TAG, "HTTP dashboard listening on :${AppSettings.DEFAULT_HTTP_PORT}")
+    }
 
+    private fun stopDashboard() {
+        mjpeg?.release()
+        mjpeg = null
+        val server = httpServer
+        httpServer = null
+        runCatching { server?.stop() }
+            .onFailure { Log.w(TAG, "Dashboard stop failed: ${it.message}") }
+        StreamState.update { it.copy(httpServerUp = false) }
+        Log.i(TAG, "Web dashboard stopped")
+    }
+
+    private fun startRtspServer(settings: StreamSettings) {
+        if (rtspServer != null) return
         val rtsp = RtspServer(port = settings.rtspPort, streamInfo = {
             val n = negotiated
             RtspStreamInfo(
@@ -271,21 +323,76 @@ class StreamService : android.app.Service(), ControlHandler {
         rtsp.start()
         rtspServer = rtsp
         Log.i(TAG, "RTSP server listening on :${settings.rtspPort}")
+    }
 
-        recorder = Mp4Recorder(this)
+    private fun stopRtspServer() {
+        val rtsp = rtspServer
+        rtspServer = null
+        runCatching { rtsp?.stop() }
+            .onFailure { Log.w(TAG, "RTSP stop failed: ${it.message}") }
+        StreamState.update { it.copy(rtspUp = false, rtspClients = 0) }
+        Log.i(TAG, "RTSP server stopped")
+    }
 
-        StreamState.update {
-            it.copy(
-                httpPort = AppSettings.DEFAULT_HTTP_PORT,
-                httpServerUp = true,
-                rtspPort = settings.rtspPort,
-                rtspUp = true,
-                phoneIpAddress = localIpAddress(),
-                lastError = null
-            )
+    /**
+     * Applies the SERVICES switches from Settings immediately: each
+     * output starts/stops the moment its toggle flips (mainExecutor
+     * serializes this against pipeline work). No-op while the pipeline
+     * is down — the next startServers() reads the flags anyway.
+     */
+    private fun applyServiceToggles(s: StreamSettings) {
+        if (!pipelineUp.get() || tornDown.get()) return
+        mainExecutor.execute {
+            if (tornDown.get() || !pipelineUp.get()) return@execute
+
+            if (s.dashboardEnabled && httpServer == null) {
+                startDashboard(s)
+                StreamState.update { it.copy(httpServerUp = true) }
+            } else if (!s.dashboardEnabled && httpServer != null) {
+                stopDashboard()
+            }
+
+            if (s.rtspEnabled && rtspServer == null) {
+                startRtspServer(s)
+                StreamState.update { it.copy(rtspUp = true) }
+            } else if (!s.rtspEnabled && rtspServer != null) {
+                stopRtspServer()
+            }
+
+            applyUdpToggle(s)
         }
+    }
 
-        registerBatteryReceiver()
+    /**
+     * The UDP toggle is the only one that touches a running stream: off
+     * drops the TS muxer + sender while the encoder keeps feeding
+     * RTSP/recording; on rebuilds both and re-seeds the muxer with the
+     * parameter sets the encoder already handed out.
+     */
+    private fun applyUdpToggle(s: StreamSettings) {
+        if (!streamUp.get()) return
+        if (!s.udpEnabled) {
+            if (muxer == null && udpStreamer == null) return
+            muxer?.reset()
+            muxer = null
+            udpStreamer?.stop()
+            udpStreamer = null
+            StreamState.update { it.copy(udpPacketsSent = 0, udpSendErrors = 0) }
+            Log.i(TAG, "UDP output off — encoder keeps feeding RTSP/recording")
+        } else if (udpStreamer == null) {
+            val mux = MpegTsMuxer { packet -> udpStreamer?.offer(packet) }
+            val sps = lastSps
+            val pps = lastPps
+            if (sps != null && pps != null) mux.setParameterSets(sps, pps)
+            muxer = mux
+            udpStreamer = UdpStreamer().also {
+                it.start(s.destinationIp, s.destinationPort)
+            }
+            Log.i(TAG, "UDP output on → udp://${s.destinationIp}:${s.destinationPort}")
+        } else {
+            // Already running: keep the sender pointed at the settings.
+            udpStreamer?.updateDestination(s.destinationIp, s.destinationPort)
+        }
     }
 
     /**
@@ -676,13 +783,22 @@ class StreamService : android.app.Service(), ControlHandler {
         }
 
         return try {
-            val mux = MpegTsMuxer { packet -> udpStreamer?.offer(packet) }
-            muxer = mux
+            // UDP output is optional: with it off the encoder still
+            // feeds RTSP and MP4 recording — only the TS muxer and
+            // sender are skipped (applyUdpToggle can add them live).
+            if (settings.udpEnabled) {
+                val mux = MpegTsMuxer { packet -> udpStreamer?.offer(packet) }
+                muxer = mux
 
-            val udp = UdpStreamer().also {
-                it.start(settings.destinationIp, settings.destinationPort)
+                val udp = UdpStreamer().also {
+                    it.start(settings.destinationIp, settings.destinationPort)
+                }
+                udpStreamer = udp
+            } else {
+                muxer = null
+                udpStreamer = null
+                Log.i(TAG, "UDP output disabled in Settings — RTSP/recording only")
             }
-            udpStreamer = udp
 
             val enc = H264Encoder(
                 width = settings.resolution.width,
@@ -712,7 +828,14 @@ class StreamService : android.app.Service(), ControlHandler {
             }
             encodedCounter.set(0)
             updateNotification()
-            Log.i(TAG, "Stream started → udp://${settings.destinationIp}:${settings.destinationPort}")
+            Log.i(
+                TAG,
+                if (settings.udpEnabled) {
+                    "Stream started → udp://${settings.destinationIp}:${settings.destinationPort}"
+                } else {
+                    "Stream started (UDP off — RTSP/recording only)"
+                }
+            )
             true
         } catch (t: Throwable) {
             Log.e(TAG, "Stream start failed", t)

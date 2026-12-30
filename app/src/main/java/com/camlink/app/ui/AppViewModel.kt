@@ -268,6 +268,23 @@ class AppViewModel(private val app: Application) : ViewModel() {
     }
 
     // ------------------------------------------------------------------
+    // SERVICE TOGGLES — persisted only; StreamService collects the
+    // settings flow and starts/stops each output the moment it flips.
+    // ------------------------------------------------------------------
+
+    fun setDashboardEnabled(enabled: Boolean) {
+        viewModelScope.launch { appSettings.update(dashboardEnabled = enabled) }
+    }
+
+    fun setRtspEnabled(enabled: Boolean) {
+        viewModelScope.launch { appSettings.update(rtspEnabled = enabled) }
+    }
+
+    fun setUdpEnabled(enabled: Boolean) {
+        viewModelScope.launch { appSettings.update(udpEnabled = enabled) }
+    }
+
+    // ------------------------------------------------------------------
     // State-card customization — persisted only; the state-card feeder
     // re-reads settings every tick, so changes show up within ~100 ms.
     // ------------------------------------------------------------------

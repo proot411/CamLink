@@ -64,6 +64,12 @@ data class StreamSettings(
     val keepAliveOnDisconnect: Boolean,
     /** HDMI signal lost → show the no-signal card over the picture. */
     val noSignalPlaceholder: Boolean,
+    /** Web dashboard (MJPEG + JSON API) on :8080. */
+    val dashboardEnabled: Boolean,
+    /** RTSP server on [rtspPort]. */
+    val rtspEnabled: Boolean,
+    /** UDP/MPEG-TS output to [destinationIp]:[destinationPort] while streaming. */
+    val udpEnabled: Boolean,
 )
 
 /**
@@ -88,6 +94,9 @@ class AppSettings(private val context: Context) {
         val NO_SIGNAL_COLOR = intPreferencesKey("no_signal_color")
         val KEEP_ALIVE = booleanPreferencesKey("keep_alive_on_disconnect")
         val NO_SIGNAL_PLACEHOLDER = booleanPreferencesKey("no_signal_placeholder")
+        val DASHBOARD_ENABLED = booleanPreferencesKey("dashboard_enabled")
+        val RTSP_ENABLED = booleanPreferencesKey("rtsp_enabled")
+        val UDP_ENABLED = booleanPreferencesKey("udp_enabled")
     }
 
     companion object {
@@ -143,6 +152,10 @@ class AppSettings(private val context: Context) {
             noSignalColor = prefs[Keys.NO_SIGNAL_COLOR] ?: DEFAULT_NO_SIGNAL_COLOR,
             keepAliveOnDisconnect = prefs[Keys.KEEP_ALIVE] ?: DEFAULT_KEEP_ALIVE,
             noSignalPlaceholder = prefs[Keys.NO_SIGNAL_PLACEHOLDER] ?: DEFAULT_NO_SIGNAL_PLACEHOLDER,
+            // Every output ships enabled — the toggles are opt-out.
+            dashboardEnabled = prefs[Keys.DASHBOARD_ENABLED] ?: true,
+            rtspEnabled = prefs[Keys.RTSP_ENABLED] ?: true,
+            udpEnabled = prefs[Keys.UDP_ENABLED] ?: true,
         )
     }
 
@@ -163,6 +176,9 @@ class AppSettings(private val context: Context) {
         noSignalColor: Int? = null,
         keepAliveOnDisconnect: Boolean? = null,
         noSignalPlaceholder: Boolean? = null,
+        dashboardEnabled: Boolean? = null,
+        rtspEnabled: Boolean? = null,
+        udpEnabled: Boolean? = null,
     ) {
         context.dataStore.edit { prefs ->
             destinationIp?.let { prefs[Keys.DEST_IP] = it }
@@ -179,6 +195,9 @@ class AppSettings(private val context: Context) {
             noSignalColor?.let { prefs[Keys.NO_SIGNAL_COLOR] = it }
             keepAliveOnDisconnect?.let { prefs[Keys.KEEP_ALIVE] = it }
             noSignalPlaceholder?.let { prefs[Keys.NO_SIGNAL_PLACEHOLDER] = it }
+            dashboardEnabled?.let { prefs[Keys.DASHBOARD_ENABLED] = it }
+            rtspEnabled?.let { prefs[Keys.RTSP_ENABLED] = it }
+            udpEnabled?.let { prefs[Keys.UDP_ENABLED] = it }
         }
     }
 }

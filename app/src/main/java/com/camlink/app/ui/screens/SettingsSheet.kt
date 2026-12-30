@@ -319,6 +319,34 @@ private fun SettingsContent(
         Hairline()
         Spacer(Modifier.height(14.dp))
 
+        // ---- network services -----------------------------------------
+        SectionHeader("SERVICES")
+        Spacer(Modifier.height(4.dp))
+        StateToggleRow(
+            title = "Web dashboard",
+            subtitle = "Live MJPEG view + JSON control API on :${AppSettings.DEFAULT_HTTP_PORT}",
+            checked = settings.dashboardEnabled,
+            onChecked = viewModel::setDashboardEnabled,
+        )
+        Hairline()
+        StateToggleRow(
+            title = "RTSP server",
+            subtitle = "rtsp://<phone-ip>:${settings.rtspPort}/live for OBS and ffplay",
+            checked = settings.rtspEnabled,
+            onChecked = viewModel::setRtspEnabled,
+        )
+        Hairline()
+        StateToggleRow(
+            title = "UDP output",
+            subtitle = "MPEG-TS to ${settings.destinationIp}:${settings.destinationPort} while streaming",
+            checked = settings.udpEnabled,
+            onChecked = viewModel::setUdpEnabled,
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Hairline()
+        Spacer(Modifier.height(14.dp))
+
         // ---- state cards ----------------------------------------------
         SectionHeader("STATE CARDS")
         Spacer(Modifier.height(4.dp))
