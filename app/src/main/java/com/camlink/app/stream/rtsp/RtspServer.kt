@@ -1,6 +1,7 @@
 package com.camlink.app.stream.rtsp
 
 import java.io.IOException
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -15,8 +16,11 @@ import kotlin.random.Random
  *
  * Threading: one accept thread (which also runs the60s session janitor and RTCP
  * Sender Reports via a1s `ServerSocket.soTimeout` tick) plus one reader thread per
- * client connection. [onAccessUnit] runs on the caller's (encoder) thread and never blocks
- * beyond a best-effort `DatagramSocket.send`.
+ * client connection. [onAccessUnit] runs on the caller's (encoder) thread and never
+ * blocks beyond a best-effort datagram send or interleaved TCP write.
+ *
+ * Transports: UDP unicast (classic `client_port` pair) and TCP interleaved
+ * (RFC 2326 §10.12), so ffplay/OBS work with `-rtsp_transport tcp` as well.
  *
  * Pure JVM: no Android dependencies — fully unit-testable.
  *
@@ -203,8 +207,7 @@ class RtspServer(
                         RtspRequest.parse(buffer, buffered)
                     } catch (e: IllegalArgumentException) {
                         // Malformed request line/header → 400 and drop the buffer.
-                        output.write(rtspResponse(null, 400, "Bad Request"))
-                        output.flush()
+                        respond(rtspResponse(null, 400, "Bad Request"), boundSession, output)
                         buffered = 0
                         break
                     }
@@ -216,16 +219,14 @@ class RtspServer(
 
                     // dispatch() also reports the connection's new bound session:
                     // SETUP binds it, TEARDOWN releases it, everything else keeps it.
-                    val (response, nextBound) = dispatch(request, socket.inetAddress, boundSession)
+                    val (response, nextBound) = dispatch(request, socket.inetAddress, boundSession, output)
                     boundSession = nextBound
-                    output.write(response)
-                    output.flush()
+                    if (response != null) respond(response, nextBound, output)
                 }
 
                 if (buffered == buffer.size) {
                     // Header terminator never arrived within the buffer → give up.
-                    output.write(rtspResponse(null, 400, "Bad Request"))
-                    output.flush()
+                    respond(rtspResponse(null, 400, "Bad Request"), boundSession, output)
                     break
                 }
                 val read = try {
@@ -258,6 +259,21 @@ class RtspServer(
         }
     }
 
+    /**
+     * Writes a response on the connection. When the connection carries an
+     * interleaved TCP session, the write goes through the session's monitor —
+     * RTP frames from the encoder thread share the same stream, so bytes
+     * must never interleave mid-frame.
+     */
+    private fun respond(bytes: ByteArray, session: RtspSession?, output: OutputStream) {
+        if (session != null && session.interleaved) {
+            session.writeMessage(bytes)
+        } else {
+            output.write(bytes)
+            output.flush()
+        }
+    }
+
     /** Returns the session referenced by the request's `Session` header, if any. */
     private fun lookupSession(request: RtspRequest): RtspSession? {
         val raw = request.header("session") ?: return null
@@ -274,25 +290,28 @@ class RtspServer(
     /**
      * Executes [request] and returns the response bytes plus the session this connection
      * is bound to afterwards (`SETUP` binds a new one, successful `TEARDOWN` releases it).
+     * The bytes are `null` only for PLAY on an interleaved session, which writes
+     * its response itself (atomic with the PLAYING flip — see [RtspSession.beginPlay]).
      */
     private fun dispatch(
         request: RtspRequest,
         peer: InetAddress,
         bound: RtspSession?,
-    ): Pair<ByteArray, RtspSession?> {
+        output: OutputStream,
+    ): Pair<ByteArray?, RtspSession?> {
         val cSeq = request.header("cseq")
             ?: return rtspResponse(null, 400, "Bad Request") to bound
         // Refresh timeout for session-scoped requests before any state check.
         lookupSession(request)
 
-        val result: Pair<ByteArray, RtspSession?> = when (request.method) {
+        val result: Pair<ByteArray?, RtspSession?> = when (request.method) {
             "OPTIONS" -> rtspResponse(
                 cSeq, 200, "OK",
                 "Public" to "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER",
             ) to bound
 
             "DESCRIBE" -> describe(request, cSeq, peer) to bound
-            "SETUP" -> setup(request, cSeq, peer, bound)
+            "SETUP" -> setup(request, cSeq, peer, bound, output)
             "PLAY" -> play(request, cSeq) to bound
             "PAUSE" -> pause(request, cSeq) to bound
             "TEARDOWN" -> teardown(request, cSeq, bound)
@@ -322,67 +341,101 @@ class RtspServer(
         cSeq: String,
         peer: InetAddress,
         bound: RtspSession?,
+        output: OutputStream,
     ): Pair<ByteArray, RtspSession?> {
         // Single-track server: a second SETUP on this connection is invalid state.
         if (bound != null && !bound.isClosed) {
             return rtspResponse(cSeq, 455, "Method Not Valid in This State") to bound
         }
         val transport = request.header("transport")
-            ?: return rtspResponse(cSeq, 400, "Bad Request") to bound
-        val (clientRtp, clientRtcp) = parseClientPorts(transport)
-            ?: return rtspResponse(cSeq, 400, "Bad Request") to bound
+            ?: return rtspResponse(cSeq, 461, "Unsupported Transport") to bound
+        val clientTransport = parseTransport(transport)
+            ?: return rtspResponse(cSeq, 461, "Unsupported Transport") to bound
 
-        // Allocate an even RTP port + odd RTCP port from5004..50998.
-        val pair = allocateUdpPair()
-            ?: return rtspResponse(cSeq, 503, "Service Not Available") to bound
+        return when (clientTransport) {
+            // TCP interleaved: RTP shares this connection — no UDP ports involved.
+            is ClientTransport.Tcp -> {
+                val id = newSessionId()
+                val session = RtspSession(
+                    id = id,
+                    clientAddress = peer,
+                    clientRtpPort = 0,
+                    clientRtcpPort = 0,
+                    sessionUrl = contentBase(request, peer),
+                    interleavedChannel = clientTransport.channel,
+                    streamOut = output,
+                )
+                sessions[id] = session
+                // SETUP completes → READY; PLAY will move it to PLAYING.
+                session.state = RtspState.READY
+                val response = rtspResponse(
+                    cSeq, 200, "OK",
+                    "Transport" to "RTP/AVP/TCP;unicast;" +
+                        "interleaved=${clientTransport.channel}-${clientTransport.channel + 1}",
+                    "Session" to "$id;timeout=$SESSION_TIMEOUT_SECONDS",
+                )
+                response to session
+            }
 
-        val id = newSessionId()
-        val session = RtspSession(
-            id = id,
-            clientAddress = peer,
-            clientRtpPort = clientRtp,
-            clientRtcpPort = clientRtcp,
-            sessionUrl = contentBase(request, peer),
-        )
-        try {
-            session.bindSockets(pair.first, pair.second, pair.third, pair.third + 1)
-        } catch (e: Exception) {
-            pair.first.close()
-            pair.second.close()
-            reportError("SETUP socket bind failed: $e")
-            return rtspResponse(cSeq, 503, "Service Not Available") to bound
+            is ClientTransport.Udp -> {
+                // Allocate an even RTP port + odd RTCP port from5004..50998.
+                val pair = allocateUdpPair()
+                    ?: return rtspResponse(cSeq, 503, "Service Not Available") to bound
+
+                val id = newSessionId()
+                val session = RtspSession(
+                    id = id,
+                    clientAddress = peer,
+                    clientRtpPort = clientTransport.rtpPort,
+                    clientRtcpPort = clientTransport.rtcpPort,
+                    sessionUrl = contentBase(request, peer),
+                )
+                try {
+                    session.bindSockets(pair.first, pair.second, pair.third, pair.third + 1)
+                } catch (e: Exception) {
+                    pair.first.close()
+                    pair.second.close()
+                    reportError("SETUP socket bind failed: $e")
+                    return rtspResponse(cSeq, 503, "Service Not Available") to bound
+                }
+                sessions[id] = session
+                // SETUP completes → READY; PLAY will move it to PLAYING.
+                session.state = RtspState.READY
+
+                val ssrcHex = "%08X".format(session.ssrc)
+                val sdpTransport = "RTP/AVP;unicast;client_port=${clientTransport.rtpPort}-${clientTransport.rtcpPort};" +
+                    "server_port=${pair.third}-${pair.third + 1};ssrc=$ssrcHex"
+                val response = rtspResponse(
+                    cSeq, 200, "OK",
+                    "Transport" to sdpTransport,
+                    "Session" to "$id;timeout=$SESSION_TIMEOUT_SECONDS",
+                )
+                response to session
+            }
         }
-        sessions[id] = session
-        // SETUP completes → READY; PLAY will move it to PLAYING.
-        session.state = RtspState.READY
-
-        val ssrcHex = "%08X".format(session.ssrc)
-        val sdpTransport = "RTP/AVP;unicast;client_port=$clientRtp-$clientRtcp;" +
-            "server_port=${pair.third}-${pair.third + 1};ssrc=$ssrcHex"
-        val response = rtspResponse(
-            cSeq, 200, "OK",
-            "Transport" to sdpTransport,
-            "Session" to "$id;timeout=$SESSION_TIMEOUT_SECONDS",
-        )
-        return response to session
     }
 
-    private fun play(request: RtspRequest, cSeq: String): ByteArray {
+    private fun play(request: RtspRequest, cSeq: String): ByteArray? {
         val session = requireSession(request, cSeq) ?: return badRequestOr454(request, cSeq)
         return when (session.state) {
             RtspState.INIT ->
                 rtspResponse(cSeq, 455, "Method Not Valid in This State")
 
             RtspState.READY, RtspState.PLAYING -> {
-                session.state = RtspState.PLAYING
                 // seq = the next sequence number that will be put on the wire; rtptime=0 at start.
-                rtspResponse(
+                val response = rtspResponse(
                     cSeq, 200, "OK",
                     "Session" to session.id,
                     "Range" to "npt=0.000-",
                     "RTP-Info" to
                         "url=${session.sessionUrl};seq=${session.packetizer.sequence};rtptime=0",
                 )
+                if (session.beginPlay(response)) {
+                    null // interleaved TCP: already on the wire, atomically with PLAYING
+                } else {
+                    session.state = RtspState.PLAYING
+                    response
+                }
             }
         }
     }
@@ -460,6 +513,34 @@ class RtspServer(
         return rtp to rtcp
     }
 
+    /** What the client asked for in SETUP's Transport header. */
+    private sealed interface ClientTransport {
+        /** UDP unicast: the client's RTP/RTCP port pair. */
+        data class Udp(val rtpPort: Int, val rtcpPort: Int) : ClientTransport
+
+        /** TCP interleaved on [channel] (RFC 2326 §10.12). */
+        data class Tcp(val channel: Int) : ClientTransport
+    }
+
+    /**
+     * Parses a Transport header, honoring comma-separated alternatives in the
+     * client's preference order. The previous UDP-only parser answered `400`
+     * to `RTP/AVP/TCP;unicast;interleaved=0-1`, so ffprobe with
+     * `-rtsp_transport tcp` (and OBS's default) died at SETUP before PLAY.
+     */
+    private fun parseTransport(transport: String): ClientTransport? {
+        for (alternative in transport.split(',')) {
+            if (alternative.contains("TCP", ignoreCase = true)) {
+                // Clients may omit `interleaved`; the RFC's default channels are 0-1.
+                val channel = TCP_CHANNEL_REGEX.find(alternative)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                // channel + 1 must stay a valid byte — it carries RTCP.
+                return if (channel in 0..254) ClientTransport.Tcp(channel) else null
+            }
+            parseClientPorts(alternative)?.let { (rtp, rtcp) -> return ClientTransport.Udp(rtp, rtcp) }
+        }
+        return null
+    }
+
     /** Binds an even/odd UDP pair in [SERVER_PORT_MIN]..[SERVER_PORT_MAX]; null when exhausted. */
     private fun allocateUdpPair(): Triple<java.net.DatagramSocket, java.net.DatagramSocket, Int>? {
         var port = SERVER_PORT_MIN
@@ -520,5 +601,6 @@ class RtspServer(
             "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER"
 
         val CLIENT_PORT_REGEX = Regex("""client_port\s*=\s*(\d+)\s*-\s*(\d+)""")
+        val TCP_CHANNEL_REGEX = Regex("""interleaved\s*=\s*(\d+)""")
     }
 }

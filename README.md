@@ -84,6 +84,7 @@ ffplay with minimal latency:
 ffplay -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
   -f mpegts udp://0.0.0.0:5001
 ffplay -rtsp_transport udp -fflags nobuffer rtsp://<phone-ip>:8554/live
+ffplay -rtsp_transport tcp -fflags nobuffer rtsp://<phone-ip>:8554/live   # through NAT/firewalls
 ```
 
 The phone and the receiver must be on the same network. Everything is

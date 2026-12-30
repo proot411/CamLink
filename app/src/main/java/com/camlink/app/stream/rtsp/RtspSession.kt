@@ -1,5 +1,7 @@
 package com.camlink.app.stream.rtsp
 
+import java.io.IOException
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -23,6 +25,17 @@ internal class RtspSession(
     val clientRtcpPort: Int,
     /** Absolute URL of the announced stream, used for `RTP-Info`. */
     val sessionUrl: String,
+    /**
+     * RTP interleaved channel when the client chose TCP transport
+     * (RFC 2326 §10.12); `-1` = classic UDP session.
+     */
+    val interleavedChannel: Int = -1,
+    /**
+     * The RTSP connection's output stream, owned by this session for
+     * interleaved TCP transport (RTP frames share it with responses —
+     * every write must go through [writeMessage]/[sendAccessUnit]'s lock).
+     */
+    private val streamOut: OutputStream? = null,
 ) {
     @Volatile
     var state: RtspState = RtspState.INIT
@@ -59,6 +72,9 @@ internal class RtspSession(
 
     private var rtcpDrainThread: Thread? = null
 
+    /** Reused4-byte interleaved frame header (guarded by `this`). */
+    private val interleavedHeader = ByteArray(4)
+
     /** Binds the RTP+RTCP UDP socket pair. Throws [java.net.SocketException] if no pair is free. */
     @Throws(SocketException::class)
     fun bindSockets(rtp: DatagramSocket, rtcp: DatagramSocket, rtpPort: Int, rtcpPort: Int) {
@@ -78,6 +94,10 @@ internal class RtspSession(
     /** Sends one access unit to the client if we are in the PLAYING state. */
     fun sendAccessUnit(annexB: ByteArray, presentationTimeUs: Long) {
         if (state != RtspState.PLAYING) return
+        if (streamOut != null) {
+            sendInterleaved(annexB, presentationTimeUs)
+            return
+        }
         val socket = rtpSocket ?: return
         val target = clientRtpPort
         try {
@@ -98,6 +118,75 @@ internal class RtspSession(
             // Never let a send failure escape into the encoder drain thread.
         }
     }
+
+    /**
+     * RFC 2326 §10.12: RTP frames ride the RTSP connection itself as
+     * `$ <channel> <len16>` + RTP packet. Every write on this stream —
+     * including responses via [writeMessage] — holds the session monitor,
+     * so the reader and encoder threads can never interleave bytes
+     * mid-frame.
+     */
+    private fun sendInterleaved(annexB: ByteArray, presentationTimeUs: Long) {
+        val out = streamOut ?: return
+        try {
+            synchronized(this) {
+                if (state != RtspState.PLAYING || stopped) return
+                for (packet in packetizer.packetize(annexB, presentationTimeUs)) {
+                    val header = interleavedHeader
+                    header[0] = INTERLEAVED_MAGIC.toByte()
+                    header[1] = interleavedChannel.toByte()
+                    header[2] = ((packet.size ushr 8) and 0xFF).toByte()
+                    header[3] = (packet.size and 0xFF).toByte()
+                    out.write(header, 0, 4)
+                    out.write(packet, 0, packet.size)
+                    // Keep the RTCP SR counters honest for interleaved sessions too.
+                    rtcpPackets++
+                    rtcpOctets += packet.size - RtpPacketizer.RTP_HEADER_SIZE
+                }
+                out.flush()
+            }
+        } catch (e: IOException) {
+            // Connection died mid-frame — mark the session dead so the encoder
+            // thread stops writing; the reader thread removes it from the map.
+            close()
+        } catch (e: Exception) {
+            // Never let a send failure escape into the encoder drain thread.
+        }
+    }
+
+    /**
+     * Writes an RTSP response on the shared TCP connection, serialized
+     * against [sendInterleaved] (both run under this session's monitor).
+     */
+    fun writeMessage(bytes: ByteArray) {
+        val out = streamOut ?: return
+        synchronized(this) {
+            out.write(bytes)
+            out.flush()
+        }
+    }
+
+    /**
+     * Enters PLAYING. For interleaved TCP sessions [response] is written inside
+     * the same critical section, so an encoder frame can never overtake the
+     * 200 OK on the shared stream. Returns `true` when the response was already
+     * written (the caller must not write it again); `false` for UDP sessions,
+     * where the caller sets the state and writes the response itself (RTP
+     * datagrams travel on different sockets and cannot overtake it).
+     */
+    fun beginPlay(response: ByteArray): Boolean {
+        val out = streamOut ?: return false
+        synchronized(this) {
+            state = RtspState.PLAYING
+            out.write(response)
+            out.flush()
+        }
+        return true
+    }
+
+    /** TCP interleaved session: RTP frames share the RTSP connection's stream. */
+    val interleaved: Boolean
+        get() = streamOut != null
 
     /** Sends an RTCP Sender Report if the5s period elapsed (called by the server's janitor). */
     fun maybeSendSenderReport(nowMs: Long) {
@@ -189,5 +278,8 @@ internal class RtspSession(
     companion object {
         /** RTCP Sender Report interval (RFC 3550 §6.2 suggests ≤5s). */
         const val RTCP_INTERVAL_MS = 5_000L
+
+        /** `$` — RFC 2326 §10.12 interleaved frame marker. */
+        const val INTERLEAVED_MAGIC = 0x24
     }
 }

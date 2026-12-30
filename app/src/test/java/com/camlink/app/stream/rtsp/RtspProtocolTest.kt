@@ -128,6 +128,29 @@ class RtspProtocolTest {
 
     private fun newClient(): Client = Client().also { clients += it }
 
+    /** Reads one interleaved frame (`$ <channel> <len16>` + RTP payload) from the control connection. */
+    private fun readInterleaved(socket: Socket): Pair<Int, ByteArray> {
+        val input = socket.getInputStream()
+        val head = ByteArray(4)
+        var read = 0
+        while (read < 4) {
+            val n = input.read(head, read, 4 - read)
+            if (n < 0) throw EOFException("server closed the connection")
+            read += n
+        }
+        assertEquals("interleaved frame marker", 0x24, head[0].toInt() and 0xFF)
+        val channel = head[1].toInt() and 0xFF
+        val length = ((head[2].toInt() and 0xFF) shl 8) or (head[3].toInt() and 0xFF)
+        val payload = ByteArray(length)
+        var got = 0
+        while (got < length) {
+            val n = input.read(payload, got, length - got)
+            if (n < 0) throw EOFException("server closed mid-frame")
+            got += n
+        }
+        return channel to payload
+    }
+
     /** Reads one full RTSP response (headers + Content-Length body) from [socket]. */
     private fun readResponse(socket: Socket): Resp {
         val input = socket.getInputStream()
@@ -385,5 +408,72 @@ class RtspProtocolTest {
 
         assertEquals(200, a.request("TEARDOWN", uri, "Session" to setupA.sessionId).status)
         assertEquals(1, server.clientCount)
+    }
+
+    @Test
+    fun `tcp interleaved transport streams rtp over the control connection`() {
+        val client = newClient()
+        val setup = client.request(
+            "SETUP", uri,
+            "Transport" to "RTP/AVP/TCP;unicast;interleaved=0-1",
+        )
+        assertEquals(200, setup.status)
+        val transport = setup.header("Transport") ?: fail("missing Transport header").let { "" }
+        assertTrue("echo must stay interleaved: $transport", transport.contains("interleaved=0-1"))
+        val sessionId = (setup.header("Session") ?: fail("missing Session header").let { "" })
+            .substringBefore(';')
+        assertEquals(0, server.clientCount) // not PLAYing yet
+
+        val play = client.request("PLAY", uri, "Session" to sessionId)
+        assertEquals(200, play.status)
+        val rtpInfo = play.header("RTP-Info") ?: fail("missing RTP-Info").let { "" }
+        assertTrue("RTP-Info must carry seq: $rtpInfo", rtpInfo.contains("seq="))
+        assertEquals(1, server.clientCount)
+
+        // Feed one access unit (SPS+PPS+IDR): three NALs → three interleaved frames.
+        val idr = byteArrayOf(0x65, 0x88.toByte(), 0x84.toByte(), 0x21, 0x7F)
+        val au = byteArrayOf(0, 0, 0, 1) + sps +
+            byteArrayOf(0, 0, 0, 1) + pps +
+            byteArrayOf(0, 0, 0, 1) + idr
+        server.onAccessUnit(au, presentationTimeUs = 1_000_000L, isKeyFrame = true)
+
+        val (firstChannel, first) = readInterleaved(client.socket)
+        assertEquals("RTP must ride channel0", 0, firstChannel)
+        assertEquals(96, first[1].toInt() and 0x7F) // payload type
+        assertEquals(0x80, first[0].toInt() and 0xC0) // V=2
+        //1_000_000 µs →90_000 at90 kHz.
+        val ts = ((first[4].toInt() and 0xFF) shl 24) or ((first[5].toInt() and 0xFF) shl 16) or
+            ((first[6].toInt() and 0xFF) shl 8) or (first[7].toInt() and 0xFF)
+        assertEquals(90_000, ts)
+
+        var last = first
+        var count = 1
+        try {
+            while (true) {
+                val (channel, payload) = readInterleaved(client.socket)
+                assertEquals("every frame rides channel0", 0, channel)
+                last = payload
+                count++
+            }
+        } catch (_: SocketTimeoutException) {
+            // expected: AU exhausted
+        }
+        assertEquals(3, count)
+        assertTrue("marker must be set on the last packet", (last[1].toInt() and 0x80) != 0)
+        assertArrayEquals(idr, last.copyOfRange(12, last.size))
+    }
+
+    @Test
+    fun `tcp transport without interleaved defaults to channel0 and unusable transports get461`() {
+        val client = newClient()
+        val setup = client.request("SETUP", uri, "Transport" to "RTP/AVP/TCP;unicast")
+        assertEquals(200, setup.status)
+        val transport = setup.header("Transport") ?: fail("missing Transport header").let { "" }
+        assertTrue("default channels are0-1: $transport", transport.contains("interleaved=0-1"))
+
+        // No client_port and no TCP → nothing we can serve (was400, RFC says461).
+        val bad = newClient()
+        assertEquals(461, bad.request("SETUP", uri, "Transport" to "RTP/AVP;unicast").status)
+        assertEquals(461, bad.request("SETUP", uri).status) // Transport header missing entirely
     }
 }

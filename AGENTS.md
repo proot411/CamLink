@@ -129,6 +129,13 @@ Data flow: `UVC device → Bitmaps → GlPipeline ─┬→ preview (UI SurfaceV
     never at open: probing the card's vendor HID channel while UVC is
     still negotiating can black out a freshly powered first connect.
     It also only claims the HID/vendor interface — never a video one.
+11. **RTSP TCP interleaved shares one stream with responses** (RFC 2326
+    §10.12): every write goes through `RtspSession`'s monitor
+    (`writeMessage`/`sendInterleaved`), and PLAY flips state + writes the
+    200 OK in one critical section (`beginPlay`) — otherwise an encoder
+    frame can overtake the response and the client chokes on `$` where it
+    expected `RTSP/1.0`. The old UDP-only `client_port` parser rejected
+    `interleaved=0-1` with 400 — ffprobe/OBS default to TCP.
 
 ## Design identity (locked — deslopify audit rules)
 
